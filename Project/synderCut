@@ -1,0 +1,382 @@
+From iris.base_logic Require Import iprop.
+From iris.proofmode Require Import proofmode.
+From iris.heap_lang Require Import lang proofmode notation.
+
+(* INVARIANTS NEEDED From iris.base_logic.lib Require Import invariants. *)
+
+Section LLnode_def.
+
+Context `{!heapGS Σ}.
+
+(* This is the Node structure defination
+  value, next node
+  hd := a pointer to head of list
+  xs := list of integers
+*)
+Fixpoint LLnode (hd : val) (xs : list Z) : iProp Σ :=
+  match xs with
+  | [] =>
+      ⌜ hd = NONEV ⌝ (*If the list is empty, then the head must NONEV which is Null*)
+  (*Otherwise there are values in the list*)
+  | v :: xs' =>
+      ∃ (l : loc) (next : val), 
+        ⌜ hd = #l ⌝ ∗ (*hd points to l*)
+        l ↦ (#v, next) ∗ (*There exists some (Val, Next Node) at l*)
+        LLnode next xs'(*Recursive to the next part of the list*)
+  end.
+
+End LLnode_def.
+
+(* We want prove validity for 3 types of list
+  1. Empty list 0 Nodes
+  2. Single list 1 Nodes
+  3. Multiple list 2+ Nodes*)
+
+(*We show that an empty LL *)
+Lemma LLnode_valid_empty `{!heapGS Σ} :
+  ⊢ LLnode NONEV [].
+Proof.
+  iPureIntro.
+  reflexivity.
+Qed.
+
+(*We show that an LL with one node only has a single Int and points to NONEV/NULL*)
+Lemma LLnode_valid_single `{!heapGS Σ} (l : loc) :
+  l ↦ (#10, NONEV)
+  ⊢ LLnode #l [10%Z].
+Proof.
+  iIntros "Hl".
+  iExists l, NONEV.
+  iSplit.
+  { iPureIntro. reflexivity. }
+  iSplitL "Hl".
+  { iFrame. }
+  iPureIntro.
+  reflexivity.
+Qed.
+
+(*We show that an LL with 2 nodes has 2 ints and that the end state is NONEV/Null*)
+Lemma LLnode_valid_multiple `{!heapGS Σ} (l1 l2 : loc) :
+  l1 ↦ (#5, #l2) ∗
+  l2 ↦ (#10, NONEV)
+  ⊢ LLnode #l1 [5%Z; 10%Z].
+Proof.
+  iIntros "[Hl1 Hl2]".
+
+  (* Step 1: unfold first node *)
+  iExists l1, #l2.
+  iSplit.
+  { iPureIntro. reflexivity. }
+  iSplitL "Hl1".
+  { iFrame. }
+
+  (* Step 2: unfold second node *)
+  iExists l2, NONEV.
+  iSplit.
+  { iPureIntro. reflexivity. }
+  iSplitL "Hl2".
+  { iFrame. }
+
+  (* Step 3: end of list *)
+  iPureIntro.
+  reflexivity.
+Qed.
+
+(*Now that we know we can meet those conditions, let's prove general validity*)
+
+Lemma LLnode_valid_general `{!heapGS Σ} (hd : val) (xs : list Z) :
+  (match xs with
+   | [] => ⌜ hd = NONEV ⌝
+   | v :: xs' =>
+     ∃ (l : loc) (next : val),
+       ⌜ hd = #l ⌝ ∗
+       l ↦ (#v, next) ∗
+       LLnode next xs'
+   end) ⊢ LLnode hd xs.
+Proof.
+  revert hd.
+  induction xs as [|v xs' IH]; intros hd.
+
+  - (* Base case: xs = [] *)
+    iIntros "H".
+    iExact "H".
+
+  - (* Inductive case: xs = v :: xs' *)
+  iIntros "H".
+  iDestruct "H" as (l next) "(-> & Hl & Hrest)".
+  iExists l, next.
+  iSplit; first done.
+  iSplitL "Hl"; first iFrame.
+  iExact "Hrest".
+
+Qed.
+
+(*Traverse*)
+Definition traverse : val :=
+  rec: "traverse" "hd" "p" :=
+    if: "p" = #0 then
+      "hd"
+    else
+      let: "node" := !"hd" in
+      let: "next" := Snd "node" in
+      "traverse" "next" ("p" - #1).
+
+
+(*We will now prove insertion again in a few different cases
+  1. Insert at the head of a list
+  2. Insert in the middle of a list 
+  3. Insert at the end of a list*)
+
+Section Insert.
+
+Context `{!heapGS Σ}.
+
+Fixpoint Insert (n : Z) (pos : nat) (xs : list Z) : list Z :=
+  match pos, xs with
+  | 0, _ => n :: xs
+  | S p', [] => [n]
+  | S p', x :: xs' => x :: Insert n p' xs'
+  end.
+
+End Insert.
+
+
+(*Insert head at start of list OR Insert into empty list*)
+Lemma insert_spec_head_case `{!heapGS Σ} (hd : val) (xs : list Z) (n : Z) :
+  {{{ LLnode hd xs }}}
+    ref (#n, hd)
+  {{{ l, RET #l; LLnode #l (Insert n 0 xs) }}}.
+Proof.
+  iIntros (Φ) "Hlist HΦ".
+
+  (* Allocate a new head node pointing to the old head *)
+  wp_alloc l as "Hl".
+
+  (* We want to show LLnode #l (n :: xs) *)
+  iModIntro.
+  iApply "HΦ".
+  iApply (LLnode_valid_general with "[-]").
+  iExists l, hd.
+  iSplit.
+  { iPureIntro. reflexivity. }
+  iSplitL "Hl".
+  { iFrame. }
+
+  (* Reuse the original LLnode for the tail *)
+  iExact "Hlist".
+Qed.
+
+Lemma insert_middle_spec `{!heapGS Σ} (l1 l2 l4 : loc) :
+  {{{ l1 ↦ (#1, #l2) ∗
+      l2 ↦ (#2, #l4) ∗
+      l4 ↦ (#4, NONEV) }}}
+    let: "node2" := ! #l2 in
+    let: "new" := ref (#3, #l4) in
+    #l2 <- (#2, "new");;
+    #l1
+  {{{ v, RET v; LLnode v (Insert 3 2 [1%Z; 2%Z; 4%Z]) }}}.
+Proof.
+  iIntros (Φ) "[Hl1 [Hl2 Hl4]] HΦ".
+
+  wp_load. wp_let.
+
+  wp_alloc l3 as "Hl3". wp_let.
+
+  wp_store. iModIntro.
+
+  (* Rebuild LLnode (Insert 3 2 [1;2;4]) = [1;2;3;4] *)
+  iApply "HΦ".
+  iApply (LLnode_valid_general with "[-]").
+  iExists l1, #l2. iSplit; first done. iSplitL "Hl1". { iFrame. }
+
+  iApply (LLnode_valid_general with "[-]").
+  iExists l2, #l3. iSplit; first done. iSplitL "Hl2". { iFrame. }
+
+  iApply (LLnode_valid_general with "[-]").
+  iExists l3, #l4. iSplit; first done. iSplitL "Hl3". { iFrame. }
+
+  iApply (LLnode_valid_general with "[-]").
+  iExists l4, NONEV. iSplit; first done. iSplitL "Hl4". { iFrame. }
+
+  iPureIntro. reflexivity.
+Qed.
+
+Lemma insert_end_spec `{!heapGS Σ} (l1 l2 l3 : loc) :
+  {{{ l1 ↦ (#1, #l2) ∗
+      l2 ↦ (#2, #l3) ∗
+      l3 ↦ (#3, NONEV) }}}
+    let: "node3" := ! #l3 in
+    let: "new" := ref (#4, NONEV) in
+    #l3 <- (#3, "new");;
+    #l1
+  {{{ v, RET v; LLnode v (Insert 4 3 [1%Z; 2%Z; 3%Z]) }}}.
+Proof.
+  iIntros (Φ) "[Hl1 [Hl2 Hl3]] HΦ".
+
+  wp_load. wp_let.
+
+  wp_alloc l4 as "Hl4". wp_let.
+
+  wp_store. 
+  iModIntro.
+  iApply "HΦ".
+
+  (* Build LLnode (Insert 4 3 [1;2;3]) = [1;2;3;4] *)
+  iApply (LLnode_valid_general with "[-]").
+  iExists l1, #l2. iSplit; first done. iSplitL "Hl1". { iFrame. }
+
+  iApply (LLnode_valid_general with "[-]").
+  iExists l2, #l3. iSplit; first done. iSplitL "Hl2". { iFrame. }
+
+  iApply (LLnode_valid_general with "[-]").
+  iExists l3, #l4. iSplit; first done. iSplitL "Hl3". { iFrame. }
+
+  iApply (LLnode_valid_general with "[-]").
+  iExists l4, NONEV. iSplit; first done. iSplitL "Hl4". { iFrame. }
+
+  iPureIntro. reflexivity.
+Qed.
+
+
+(*We will now prove deletion in a few different cases
+  1. Delete the head of a list
+  2. Delete in the middle of a list 
+  3. Delete at the end of a list*)
+
+Section Delete.
+
+Context `{!heapGS Σ}.
+
+Fixpoint Delete (pos : nat) (xs : list Z) : list Z :=
+  match pos, xs with
+  | _, [] => []                          (* Deleting from empty list yields empty list *)
+  | 0, x :: xs' => xs'                   (* Deleting at position 0 returns the tail *)
+  | S p', x :: xs' => x :: Delete p' xs' (* Deleting at position p' in the tail *)
+  end.
+
+End Delete.
+
+
+
+Lemma delete_head_spec `{!heapGS Σ} (hd : val) (xs : list Z) :
+  xs ≠ [] →
+  {{{ LLnode hd xs }}}
+    let: "node" := !hd in
+    let: "next" := Snd "node" in
+    "next"
+  {{{ v, RET v; LLnode v (Delete 0 xs) }}}.
+Proof.
+  iIntros (Hnot_empty Φ) "Hlist HΦ".
+ 
+  (* Destruct xs to handle the non-empty case *)
+  destruct xs as [|x xs']; first contradiction.
+ 
+  (* Unfold LLnode for (x :: xs') *)
+  iDestruct "Hlist" as (l next) "(-> & Hl & Hrest)".
+ 
+  (* Execute the load operation *)
+  wp_load.
+  wp_let.
+ 
+  (* Get the next pointer *)
+  iDestruct "Hl" as "[Hl _]".
+  wp_proj.
+  wp_let.
+ 
+  (* We now return the next pointer, which represents (Delete 0 (x :: xs')) = xs' *)
+  iModIntro.
+  iApply "HΦ".
+  iExact "Hrest".
+Qed.
+
+
+Lemma delete_middle_spec `{!heapGS Σ} (l1 l2 l3 : loc) :
+  {{{ l1 ↦ (#1, #l2) ∗
+      l2 ↦ (#2, #l3) ∗
+      l3 ↦ (#3, NONEV) }}}
+    let: "node1" := ! #l1 in
+    let: "node2" := ! #l2 in
+    let: "next2" := Snd "node2" in
+    #l1 <- (#1, "next2");;
+    #l1
+  {{{ v, RET v; LLnode v (Delete 1 [1%Z; 2%Z; 3%Z]) }}}.
+Proof.
+  iIntros (Φ) "[Hl1 [Hl2 Hl3]] HΦ".
+  wp_load. wp_let.
+  wp_load. wp_let.
+ 
+  (* Get the next pointer of node2 (l3) *)
+  iDestruct "Hl2" as "[_ Hl2]".
+  wp_proj. wp_let.
+ 
+  (* Update l1 to point to l3, essentially skipping l2 *)
+  wp_store.
+ 
+  (* Now we have l1 -> l3, which represents [1; 3] = Delete 1 [1; 2; 3] *)
+  iModIntro.
+  iApply "HΦ".
+ 
+  (* Build the resulting linked list *)
+  iApply (LLnode_valid_general with "[-]").
+  iExists l1, #l3. iSplit; first done. iSplitL "Hl1". { iFrame. }
+ 
+  (* Link to the final node *)
+  iApply (LLnode_valid_general with "[-]").
+  iExists l3, NONEV. iSplit; first done. iSplitL "Hl3". { iFrame. }
+ 
+  iPureIntro. reflexivity.
+Qed.
+
+
+Lemma delete_end_spec `{!heapGS Σ} (l1 l2 l3 : loc) :
+  {{{ l1 ↦ (#1, #l2) ∗
+      l2 ↦ (#2, #l3) ∗
+      l3 ↦ (#3, NONEV) }}}
+    let: "node2" := ! #l2 in
+    #l2 <- (#2, NONEV);;
+    #l1
+  {{{ v, RET v; LLnode v (Delete 2 [1%Z; 2%Z; 3%Z]) }}}.
+Proof.
+  iIntros (Φ) "[Hl1 [Hl2 Hl3]] HΦ".
+ 
+  (* Load node2 *)
+  wp_load. wp_let.
+ 
+  (* Update node2 to point to NONEV, effectively removing l3 *)
+  wp_store.
+ 
+  (* Now we have l1 -> l2 -> NONEV, which represents [1; 2] = Delete 2 [1; 2; 3] *)
+  iModIntro.
+  iApply "HΦ".
+ 
+  (* Build the resulting linked list *)
+  iApply (LLnode_valid_general with "[-]").
+  iExists l1, #l2. iSplit; first done. iSplitL "Hl1". { iFrame. }
+ 
+  (* Final node now points to NONEV *)
+  iApply (LLnode_valid_general with "[-]").
+  iExists l2, NONEV. iSplit; first done. iSplitL "Hl2". { iFrame. }
+ 
+  iPureIntro. reflexivity.
+Qed.
+
+
+Section Reverse.
+
+Context `{!heapGS Σ}.
+
+Definition reverse : val :=
+  rec: "reverse" "curr" "prev" :=
+    if: "curr" = NONEV then
+      "prev"
+    else
+      let: "node" := !"curr" in
+      let: "next" := Snd "node" in
+      "curr" <- (Fst "node", "prev");;
+      "reverse" "next" "curr".
+
+
+End Reverse.
+
+
+
